@@ -57,7 +57,7 @@ struct ContentView: View {
         engine.transcriptionEnabled && !engine.modelReady && !showDetail && !engine.recording && !engine.finishing
     }
     private var canRecord: Bool {
-        !locked && !changingCamera && !changingMicrophone
+        !locked && !changingCamera && !changingMicrophone && !engine.computerAudioConnecting
             && engine.destination != nil && (engine.screenEnabled || engine.cameraEnabled)
             && (!engine.screenEnabled || engine.screenPreview != nil)
             && (!engine.cameraEnabled || engine.cameraPreview != nil)
@@ -223,6 +223,28 @@ struct ContentView: View {
                 .disabled(engine.finishing || engine.starting || engine.restoringSources || changingMicrophone)
             Text(engine.audioEnabled ? "System default microphone" : "Off · No microphone audio")
                 .font(.caption).foregroundStyle(.secondary)
+            Toggle(isOn: Binding(get: { engine.computerAudioEnabled }, set: { _ in
+                Task { @MainActor in await engine.toggleComputerAudio() }
+            })) { Label("Computer audio", systemImage: "speaker.wave.2") }
+                .toggleStyle(SourceToggleStyle(microphoneActivity: engine.computerAudioLevel, showsMicrophoneActivity: engine.computerAudioEnabled))
+                .disabled(locked || engine.computerAudioConnecting)
+            Text(computerAudioCaption).font(.caption).foregroundStyle(.secondary)
+            if engine.computerAudioEnabled && engine.audioEnabled {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "mic").accessibilityHidden(true)
+                        Slider(value: $engine.microphoneMixBalance, in: 0...1)
+                            .accessibilityLabel("Microphone and computer audio balance")
+                            .accessibilityValue(mixBalanceDescription)
+                        Image(systemName: "speaker.wave.2").accessibilityHidden(true)
+                    }
+                    Text("Mixed into one track · \(mixBalanceDescription)").font(.caption2).foregroundStyle(.secondary)
+                    Text("Using speakers? Your microphone may pick up the sound twice. Headphones avoid this.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                .disabled(engine.finishing)
+                .padding(10).background(RecorderStyle.subtle, in: RoundedRectangle(cornerRadius: 8))
+            }
             Toggle(isOn: Binding(get: { engine.cameraEnabled }, set: { _ in
                 changingCamera = true
                 Task { @MainActor in await engine.toggleCamera(); changingCamera = false }
@@ -254,6 +276,18 @@ struct ContentView: View {
                 Text("Remembered for your next recording.").font(.caption2).foregroundStyle(.secondary).padding(.leading, 20)
             }
         }.font(.callout)
+    }
+
+    private var computerAudioCaption: String {
+        if engine.computerAudioConnecting { return "Connecting…" }
+        guard engine.computerAudioEnabled else { return "Off · Sound from your Mac isn’t recorded" }
+        return engine.screenEnabled && engine.screenIsWindow ? "Selected window’s app only" : "Everything · Recorder excluded"
+    }
+
+    private var mixBalanceDescription: String {
+        let value = engine.microphoneMixBalance
+        if abs(value - 0.5) < 0.03 { return "Balanced" }
+        return value < 0.5 ? "Favoring microphone" : "Favoring computer audio"
     }
 
     private func sectionTitle(_ title: String) -> some View {

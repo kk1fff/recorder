@@ -125,4 +125,16 @@ final class AudioMixerTests: XCTestCase {
         let round = try XCTUnwrap(AudioSampleConverter().convert(buffer))
         XCTAssertEqual(round.count, 3)
     }
+
+    func testBufferDeliveredWithinHoldBackIsNotTrimmed() {
+        // A 100 ms buffer that starts 250 ms behind "now" is still mixed whole when the cursor holds back 300 ms.
+        var mixer = AudioMixer()
+        let now = 48_000
+        let holdBack = 14_400
+        _ = mixer.drain(upTo: now - holdBack)
+        let start = now - 12_000
+        mixer.push([Float](repeating: 0.5, count: 4800), source: .microphone, startIndex: start)
+        let output = mixer.drain(upTo: now + 24_000)
+        XCTAssertEqual(output.filter { $0 == 0.5 }.count, 4800)
+    }
 }

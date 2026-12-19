@@ -485,7 +485,7 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
             let next = SCStream(filter: filter, configuration: config, delegate: self)
             try next.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
             computerAudioStream = next
-            queue.sync { audioOutputStream = next; computerMeter.reset() }
+            queue.sync { audioOutputStream = next; computerMeter.reset(); computerConverter = AudioSampleConverter() }
             try await next.startCapture()
             if computerAudioGeneration != generation { try? await next.stopCapture() }
         } catch {
@@ -521,16 +521,23 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
     private func mixIn(_ samples: [Float], at timestamp: CMTime, source: AudioMixer.Source) {
         guard !samples.isEmpty else { return }
         let offset = CMTimeSubtract(timestamp, startTime)
-        guard offset.isNumeric else { rejectedAudioBuffers += 1; return }
+        // A timestamp far ahead of real time means a different clock; zero-filling to it would exhaust memory.
+        let now = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), startTime).seconds
+        guard offset.isNumeric, offset.seconds < now + 1 else { rejectedAudioBuffers += 1; return }
         receivedAudioBuffers += 1
         appendedAudioBuffers += 1
         mixer?.push(samples, source: source, startIndex: Int((offset.seconds * Double(AudioMixer.sampleRate)).rounded()))
     }
 
-    /// Media queue. Keeps a short delay so both sources have delivered before a window is mixed.
-    private func drainMixer(final: Bool) {
+    /// Media queue. Capture buffers arrive after their duration plus delivery latency, so hold
+    /// mixing back long enough that a buffer's start is not already behind the cursor.
+    private static let mixerHoldBack = 0.3
+
+    /// `until` marks the end of a final drain; earlier audio had `mixerHoldBack` seconds to arrive.
+    private func drainMixer(final: Bool, until stopTime: CMTime? = nil) {
         guard mixer != nil, let writer, writer.status == .writing, let audioInput, audioInput.isReadyForMoreMediaData else { return }
-        let elapsed = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), startTime).seconds - (final ? 0 : 0.1)
+        let reference = final ? (stopTime ?? CMClockGetTime(CMClockGetHostTimeClock())) : CMClockGetTime(CMClockGetHostTimeClock())
+        let elapsed = CMTimeSubtract(reference, startTime).seconds - (final ? 0 : Self.mixerHoldBack)
         let end = Int((elapsed * Double(AudioMixer.sampleRate)).rounded(.down))
         guard let start = mixer?.cursor, end > start, let samples = mixer?.drain(upTo: end),
               let buffer = MixedAudioSampleBuffer.make(samples, startIndex: start, startTime: startTime) else { return }
@@ -708,13 +715,21 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
 
     func stop(completion: (() -> Void)? = nil) {
         recording = false; finishing = true; status = "Finishing MP4…"
+        let stopTime = CMClockGetTime(CMClockGetHostTimeClock())
         queue.async {
+            // Let the last buffers of each source arrive before the mix is closed.
+            guard self.mixer != nil else { self.finishRecording(stopTime: stopTime, completion: completion); return }
+            self.queue.asyncAfter(deadline: .now() + Self.mixerHoldBack) { self.finishRecording(stopTime: stopTime, completion: completion) }
+        }
+    }
+
+    private func finishRecording(stopTime: CMTime, completion: (() -> Void)?) {
             self.timer?.cancel(); self.timer = nil
             guard let asset = self.writer else { DispatchQueue.main.async { self.finishing = false; completion?() }; return }
             self.writeFrame()
-            self.drainMixer(final: true)
+            self.drainMixer(final: true, until: stopTime)
             self.mixer = nil
-            asset.endSession(atSourceTime: CMClockGetTime(CMClockGetHostTimeClock()))
+            asset.endSession(atSourceTime: max(stopTime, startTime))
             self.videoInput?.markAsFinished(); self.audioInput?.markAsFinished()
             self.mediaLog.info("Recording audio: received=\(self.receivedAudioBuffers), appended=\(self.appendedAudioBuffers), rejected=\(self.rejectedAudioBuffers)")
             let missingAudio = self.expectedAudio && self.appendedAudioBuffers == 0
@@ -734,7 +749,6 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
                     completion?()
                 }
             }
-        }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {

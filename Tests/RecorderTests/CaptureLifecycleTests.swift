@@ -26,6 +26,28 @@ final class CaptureLifecycleTests: XCTestCase {
         XCTAssertFalse(engine.recording)
     }
 
+    @MainActor func testMixBalanceIsRememberedAndClamped() {
+        let preferences = UserDefaults(suiteName: UUID().uuidString)!
+        XCTAssertEqual(CaptureEngine(preferences: preferences).microphoneMixBalance, 0.5)
+        let engine = CaptureEngine(preferences: preferences)
+        engine.microphoneMixBalance = 0.8
+        XCTAssertEqual(CaptureEngine(preferences: preferences).microphoneMixBalance, 0.8)
+        preferences.set(7.0, forKey: "microphoneMixBalance")
+        XCTAssertEqual(CaptureEngine(preferences: preferences).microphoneMixBalance, 1)
+    }
+
+    @MainActor func testComputerAudioCannotChangeWhileRecordingAndSuspensionKeepsItOff() async {
+        let engine = CaptureEngine(preferences: UserDefaults(suiteName: UUID().uuidString)!)
+        XCTAssertFalse(engine.computerAudioEnabled)
+        engine.recording = true
+        await engine.toggleComputerAudio()
+        XCTAssertFalse(engine.computerAudioEnabled)
+        XCTAssertFalse(engine.computerAudioConnecting)
+        engine.recording = false
+        engine.suspendPreview()
+        XCTAssertEqual(engine.computerAudioLevel, 0)
+    }
+
     @MainActor func testSuspensionDoesNotInterruptActiveRecording() {
         let engine = CaptureEngine(preferences: UserDefaults(suiteName: UUID().uuidString)!)
         engine.recording = true

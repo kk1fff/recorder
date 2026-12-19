@@ -10,6 +10,13 @@ voice. Select the screen resolution cap before enabling screen capture.
 When the microphone is on, a five-bar activity meter responds to input sound even
 before recording. It fades to gray in silence and hides when muted without moving
 the microphone label or switch. It indicates sound level, not speech recognition.
+Turn on Computer audio to record the sound your Mac plays, excluding Recorder itself.
+With a screen selected it captures everything on that display; with a single window
+selected it captures only that window's app. With the microphone also on, both are mixed
+into one audio track and a slider sets the balance (centered keeps both at full level).
+Computer audio uses the Screen & System Audio Recording permission and must be turned
+on again after relaunching. With speakers, the microphone may pick the sound up a
+second time; headphones avoid that.
 Choose a destination folder before recording; Recorder remembers it across launches.
 Start plays a short chime before the recording timeline begins, followed by a
 brief pause to let speaker sound decay. The button shows “Starting…” during this
@@ -35,7 +42,7 @@ Whisper Large v3 Turbo (compressed) and its tokenizer into Application Support.
 Wait for setup before recording with transcription, or turn it off to record video
 without waiting for a model. Failed setup can be retried. Later launches work offline with the cached model.
 Transcription runs locally on Apple Silicon, detects the spoken language, and
-uses microphone audio only. A progress bar shows completed audio processing.
+transcribes the recording's audio track: the microphone, computer audio, or both mixed. A progress bar shows completed audio processing.
 No speech produces an empty SRT.
 
 After Stop, the recording detail screen opens with a native video player. When

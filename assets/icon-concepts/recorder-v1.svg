@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <title>Recorder — capture frame concept</title>
+  <desc>A coral recording dot inside four soft white capture corners on a dark rounded tile.</desc>
+  <!-- Palette and geometry are deliberately simple for easy iteration. -->
+  <rect id="tile" x="64" y="64" width="896" height="896" rx="208" fill="#20232B"/>
+  <g id="capture-frame" stroke="#F4F2ED" stroke-width="48" stroke-linecap="round">
+    <path id="top-left" d="M280 410V328Q280 280 328 280H410"/>
+    <path id="top-right" d="M614 280H696Q744 280 744 328V410"/>
+    <path id="bottom-right" d="M744 614V696Q744 744 696 744H614"/>
+    <path id="bottom-left" d="M410 744H328Q280 744 280 696V614"/>
+  </g>
+  <circle id="record-dot" cx="512" cy="512" r="112" fill="#FF605B"/>
+</svg>

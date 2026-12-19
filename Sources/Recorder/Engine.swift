@@ -45,6 +45,19 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
     @Published var screenEnabled = false
     @Published var audioEnabled = false
     @Published private(set) var microphoneLevel = 0.0
+    @Published private(set) var computerAudioEnabled = false
+    @Published private(set) var computerAudioLevel = 0.0
+    @Published private(set) var computerAudioConnecting = false
+    /// True when the selected screen source is a single window, so only its app's audio is captured.
+    @Published private(set) var screenIsWindow = false
+    /// 0 records only the microphone, 1 only computer audio; the centre keeps both at full level.
+    @Published var microphoneMixBalance: Double {
+        didSet {
+            preferences.set(microphoneMixBalance, forKey: "microphoneMixBalance")
+            let gains = AudioMixer.gains(balance: microphoneMixBalance)
+            queue.async { self.mixer?.microphoneGain = gains.microphone; self.mixer?.computerGain = gains.computer }
+        }
+    }
     // UI generation rejects updates queued by a previous microphone session.
     private var microphoneGeneration = UUID()
     private var microphoneSilenceReset: DispatchWorkItem?
@@ -95,6 +108,7 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
         self.screenSourceProvider = screenSourceProvider
         self.preferences = preferences
         self.transcriptionEnabled = preferences.object(forKey: "transcriptionEnabled") as? Bool ?? true
+        self.microphoneMixBalance = min(1, max(0, preferences.object(forKey: "microphoneMixBalance") as? Double ?? 0.5))
         super.init()
         if let data = preferences.data(forKey: "destinationBookmark") {
             var stale = false
@@ -181,6 +195,16 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
     private let micSession = AVCaptureSession()
     private var stream: SCStream?
     private var mediaStream: SCStream? // Access only on the media queue.
+    private var computerAudioStream: SCStream?
+    private var audioOutputStream: SCStream? // Access only on the media queue.
+    private var computerAudioGeneration = UUID()
+    private var computerAudioMeterReset: DispatchWorkItem?
+    private var selectedFilter: SCContentFilter?
+    // Media queue only: present while a recording mixes computer audio with the microphone.
+    private var mixer: AudioMixer?
+    private var micConverter = AudioSampleConverter()
+    private var computerConverter = AudioSampleConverter()
+    private var computerMeter = MicrophoneLevelMeter()
     private var screenRequestID = UUID()
     private var selectedSourceID: String?
     private var cameraImage: CIImage?
@@ -255,7 +279,7 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
         await selectSource(id: source.id)
     }
 
-    @MainActor private func selectSource(id: String) async {
+    @MainActor private func selectSource(id: String, restartAudio: Bool = true) async {
         guard previewActive, !recording, !starting, !finishing else { return }
         screenRequestID = UUID()
         let requestID = screenRequestID
@@ -290,9 +314,12 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
                 return
             }
             selectedSourceID = id
+            selectedFilter = source.filter
+            screenIsWindow = source.filter.style == .window
             selectedScreenSize = size
             screenEnabled = true; sourceName = source.name
             status = "Screen selected."
+            if restartAudio, computerAudioEnabled { await restartComputerAudioStream() }
         } catch {
             guard requestID == screenRequestID else { return }
             let failed = detachScreenStream()
@@ -311,6 +338,8 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
         stream = nil
         queue.sync { self.mediaStream = nil; self.useScreen = false; self.screenImage = nil }
         screenPreview = nil
+        selectedFilter = nil
+        screenIsWindow = false
         return previous
     }
 
@@ -322,6 +351,7 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
         screenEnabled = false
         sourceName = "No screen selected"
         if let previous { try? await previous.stopCapture() }
+        if computerAudioEnabled { await restartComputerAudioStream() }
     }
 
     func toggleCamera() async { await setCameraEnabled(!cameraEnabled) }
@@ -398,6 +428,122 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
         } catch { self.error = error.localizedDescription }
     }
 
+    // MARK: Computer audio
+
+    /// Computer audio uses its own tiny stream so it is independent of the screen preview.
+    /// It follows the selected screen or window; without one it captures the main display.
+    @MainActor func toggleComputerAudio() async { await setComputerAudioEnabled(!computerAudioEnabled) }
+
+    @MainActor private func setComputerAudioEnabled(_ enabled: Bool) async {
+        guard !recording, !starting, !finishing, !restoringSources else { return }
+        if !enabled {
+            computerAudioEnabled = false
+            computerAudioConnecting = false
+            if let previous = detachComputerAudioStream() { try? await previous.stopCapture() }
+            return
+        }
+        guard !computerAudioConnecting else { return }
+        computerAudioEnabled = true
+        await restartComputerAudioStream()
+    }
+
+    @discardableResult private func detachComputerAudioStream() -> SCStream? {
+        let previous = computerAudioStream
+        computerAudioStream = nil
+        computerAudioGeneration = UUID()
+        computerAudioMeterReset?.cancel()
+        computerAudioLevel = 0
+        computerAudioConnecting = false
+        queue.sync { audioOutputStream = nil; computerMeter.reset() }
+        return previous
+    }
+
+    @MainActor private func restartComputerAudioStream() async {
+        guard computerAudioEnabled, previewActive else { return }
+        let previous = detachComputerAudioStream()
+        let generation = computerAudioGeneration
+        computerAudioConnecting = true
+        defer { if computerAudioGeneration == generation { computerAudioConnecting = false } }
+        if let previous { try? await previous.stopCapture() }
+        guard computerAudioGeneration == generation, computerAudioEnabled, previewActive else { return }
+        do {
+            let filter: SCContentFilter
+            if let selectedFilter { filter = selectedFilter }
+            else {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let display = content.displays.first else { throw RecorderError.message("No display is available for computer audio.") }
+                filter = SCContentFilter(display: display, excludingWindows: [])
+            }
+            guard computerAudioGeneration == generation else { return }
+            let config = SCStreamConfiguration()
+            config.capturesAudio = true
+            config.excludesCurrentProcessAudio = true // Never record the start chime or Recorder itself.
+            config.sampleRate = AudioMixer.sampleRate
+            config.channelCount = 1
+            config.width = 2; config.height = 2
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+            let next = SCStream(filter: filter, configuration: config, delegate: self)
+            try next.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+            computerAudioStream = next
+            queue.sync { audioOutputStream = next; computerMeter.reset(); computerConverter = AudioSampleConverter() }
+            try await next.startCapture()
+            if computerAudioGeneration != generation { try? await next.stopCapture() }
+        } catch {
+            guard computerAudioGeneration == generation else { return }
+            let failed = detachComputerAudioStream()
+            if let failed { try? await failed.stopCapture() }
+            computerAudioEnabled = false
+            self.error = "Could not capture computer audio: \(error.localizedDescription). Allow Recorder in System Settings → Privacy & Security → Screen & System Audio Recording."
+        }
+    }
+
+    /// Media queue.
+    private func handleComputerAudio(_ sampleBuffer: CMSampleBuffer, from stream: SCStream) {
+        guard audioOutputStream === stream, sampleBuffer.isValid else { return }
+        guard let samples = computerConverter.convert(sampleBuffer) else { return }
+        if mixer != nil, writer?.status == .writing { mixIn(samples, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), source: .computer) }
+        if let level = computerMeter.update(power: AudioMixer.decibels(samples), at: ProcessInfo.processInfo.systemUptime) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.computerAudioStream === stream else { return }
+                self.computerAudioLevel = level
+                self.computerAudioMeterReset?.cancel()
+                let reset = DispatchWorkItem { [weak self] in
+                    guard let self, self.computerAudioStream === stream else { return }
+                    self.computerAudioLevel = 0
+                }
+                self.computerAudioMeterReset = reset
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: reset)
+            }
+        }
+    }
+
+    /// Media queue. Buffer timestamps must already be on the host clock.
+    private func mixIn(_ samples: [Float], at timestamp: CMTime, source: AudioMixer.Source) {
+        guard !samples.isEmpty else { return }
+        let offset = CMTimeSubtract(timestamp, startTime)
+        // A timestamp far ahead of real time means a different clock; zero-filling to it would exhaust memory.
+        let now = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), startTime).seconds
+        guard offset.isNumeric, offset.seconds < now + 1 else { rejectedAudioBuffers += 1; return }
+        receivedAudioBuffers += 1
+        appendedAudioBuffers += 1
+        mixer?.push(samples, source: source, startIndex: Int((offset.seconds * Double(AudioMixer.sampleRate)).rounded()))
+    }
+
+    /// Media queue. Capture buffers arrive after their duration plus delivery latency, so hold
+    /// mixing back long enough that a buffer's start is not already behind the cursor.
+    private static let mixerHoldBack = 0.3
+
+    /// `until` marks the end of a final drain; earlier audio had `mixerHoldBack` seconds to arrive.
+    private func drainMixer(final: Bool, until stopTime: CMTime? = nil) {
+        guard mixer != nil, let writer, writer.status == .writing, let audioInput, audioInput.isReadyForMoreMediaData else { return }
+        let reference = final ? (stopTime ?? CMClockGetTime(CMClockGetHostTimeClock())) : CMClockGetTime(CMClockGetHostTimeClock())
+        let elapsed = CMTimeSubtract(reference, startTime).seconds - (final ? 0 : Self.mixerHoldBack)
+        let end = Int((elapsed * Double(AudioMixer.sampleRate)).rounded(.down))
+        guard let start = mixer?.cursor, end > start, let samples = mixer?.drain(upTo: end),
+              let buffer = MixedAudioSampleBuffer.make(samples, startIndex: start, startTime: startTime) else { return }
+        if !audioInput.append(buffer) { report(writer.error?.localizedDescription ?? "Audio encoding failed.") }
+    }
+
     // Choices survive suspension, but hardware and queued UI updates do not.
     func suspendPreview() {
         guard !recording else { return }
@@ -405,6 +551,9 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
         screenRequestID = UUID()
         selectingScreen = false
         if let previous = detachScreenStream() {
+            Task { try? await previous.stopCapture() }
+        }
+        if let previous = detachComputerAudioStream() {
             Task { try? await previous.stopCapture() }
         }
         lifecycleID = UUID()
@@ -430,17 +579,22 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
         guard previewActive, lifecycleID == id else { return }
         if audioEnabled { await setAudioEnabled(true) }
         guard previewActive, lifecycleID == id else { return }
-        if let selectedSourceID { await selectSource(id: selectedSourceID) }
+        if let selectedSourceID { await selectSource(id: selectedSourceID, restartAudio: false) }
+        guard previewActive, lifecycleID == id else { return }
+        if computerAudioEnabled { await restartComputerAudioStream() }
     }
 
     func start() {
-        guard !starting, !recording, !finishing, !restoringSources, !selectingScreen, previewActive else { return }
+        guard !starting, !recording, !finishing, !restoringSources, !selectingScreen, !computerAudioConnecting, previewActive else { return }
         guard !transcriptionEnabled || modelReady else { return }
         guard let destination, FileManager.default.isWritableFile(atPath: destination.path) else {
             error = "Choose an available, writable destination folder."; return
         }
         guard queue.sync(execute: { (useScreen || useCamera) && (!useScreen || screenImage != nil) && (!useCamera || cameraImage != nil) }) else {
             error = "Wait for your selected sources to connect before recording."; return
+        }
+        guard !computerAudioEnabled || queue.sync(execute: { audioOutputStream != nil }) else {
+            error = "Computer audio is still connecting. Try again in a moment."; return
         }
         let id = lifecycleID
         starting = true
@@ -504,7 +658,15 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
                 guard asset.startWriting() else { throw asset.error ?? RecorderError.message("Cannot start MP4 writer.") }
                 startTime = CMClockGetTime(CMClockGetHostTimeClock())
                 asset.startSession(atSourceTime: startTime)
-                appendedAudioBuffers = 0; receivedAudioBuffers = 0; rejectedAudioBuffers = 0; reportedAudioStall = false; expectedAudio = useAudio
+                appendedAudioBuffers = 0; receivedAudioBuffers = 0; rejectedAudioBuffers = 0; reportedAudioStall = false
+                if audioOutputStream != nil {
+                    var next = AudioMixer()
+                    let gains = AudioMixer.gains(balance: microphoneMixBalance)
+                    next.microphoneGain = gains.microphone; next.computerGain = gains.computer
+                    mixer = next
+                    micConverter = AudioSampleConverter(); computerConverter = AudioSampleConverter()
+                }
+                expectedAudio = useAudio || mixer != nil
                 writer = asset; videoInput = video; audioInput = audio; adaptor = pixels; writingURL = url; frameCount = 0
                 let timer = DispatchSource.makeTimerSource(queue: queue)
                 timer.schedule(deadline: .now(), repeating: 1.0 / 30)
@@ -534,6 +696,7 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
             reportedAudioStall = true
             report("Microphone audio stopped arriving. Check the microphone connection; video recording is continuing.")
         }
+        drainMixer(final: false)
         guard let writer, writer.status == .writing, let videoInput, videoInput.isReadyForMoreMediaData, let adaptor, let pool = adaptor.pixelBufferPool else { return }
         var buffer: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else { return }
@@ -552,11 +715,21 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
 
     func stop(completion: (() -> Void)? = nil) {
         recording = false; finishing = true; status = "Finishing MP4…"
+        let stopTime = CMClockGetTime(CMClockGetHostTimeClock())
         queue.async {
+            // Let the last buffers of each source arrive before the mix is closed.
+            guard self.mixer != nil else { self.finishRecording(stopTime: stopTime, completion: completion); return }
+            self.queue.asyncAfter(deadline: .now() + Self.mixerHoldBack) { self.finishRecording(stopTime: stopTime, completion: completion) }
+        }
+    }
+
+    private func finishRecording(stopTime: CMTime, completion: (() -> Void)?) {
             self.timer?.cancel(); self.timer = nil
             guard let asset = self.writer else { DispatchQueue.main.async { self.finishing = false; completion?() }; return }
             self.writeFrame()
-            asset.endSession(atSourceTime: CMClockGetTime(CMClockGetHostTimeClock()))
+            self.drainMixer(final: true, until: stopTime)
+            self.mixer = nil
+            asset.endSession(atSourceTime: max(stopTime, startTime))
             self.videoInput?.markAsFinished(); self.audioInput?.markAsFinished()
             self.mediaLog.info("Recording audio: received=\(self.receivedAudioBuffers), appended=\(self.appendedAudioBuffers), rejected=\(self.rejectedAudioBuffers)")
             let missingAudio = self.expectedAudio && self.appendedAudioBuffers == 0
@@ -567,7 +740,7 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
                     self.finishing = false
                     self.suspendPreview()
                     if asset.status == .completed {
-                        if missingAudio { self.error = "Video saved, but no microphone audio was received. Check your microphone before the next recording." }
+                        if missingAudio { self.error = "Video saved, but no audio was received. Check your microphone and computer audio before the next recording." }
                         self.lastFile = url
                         if self.lastRecordingNeedsTranscript { self.transcribeLastRecording() }
                         else { self.status = "Video saved." }
@@ -576,7 +749,6 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
                     completion?()
                 }
             }
-        }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -593,7 +765,14 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
             if let level = microphoneMeter.update(power: power, at: ProcessInfo.processInfo.systemUptime) {
                 publishMicrophoneLevel(level, generation: meterGeneration)
             }
-            if let writer, writer.status == .writing, let audioInput, audioInput.isReadyForMoreMediaData,
+            if mixer != nil {
+                if writer?.status == .writing, let clock = micSession.synchronizationClock {
+                    do {
+                        let sample = try RecordingAudioTiming.convert(sampleBuffer, from: clock, to: CMClockGetHostTimeClock())
+                        if let samples = micConverter.convert(sample) { mixIn(samples, at: CMSampleBufferGetPresentationTimeStamp(sample), source: .microphone) }
+                    } catch { report(error.localizedDescription) }
+                }
+            } else if let writer, writer.status == .writing, let audioInput, audioInput.isReadyForMoreMediaData,
                let clock = micSession.synchronizationClock {
                 do {
                     let sample = try RecordingAudioTiming.convert(sampleBuffer, from: clock, to: CMClockGetHostTimeClock())
@@ -621,6 +800,7 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio { handleComputerAudio(sampleBuffer, from: stream); return }
         guard mediaStream === stream, type == .screen, sampleBuffer.isValid, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer), useScreen else { return }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]], let raw = attachments.first?[.status] as? Int, raw != SCFrameStatus.complete.rawValue { return }
         screenImage = CIImage(cvPixelBuffer: buffer)
@@ -637,6 +817,13 @@ final class CaptureEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamD
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         let failure = error as NSError
+        DispatchQueue.main.async {
+            guard self.computerAudioStream === stream else { return }
+            self.detachComputerAudioStream()
+            self.computerAudioEnabled = false
+            // A running recording keeps its video and microphone; the mixer fills computer audio with silence.
+            self.error = "Computer audio stopped: \(error.localizedDescription). Turn it on again to reconnect."
+        }
         mediaLog.error("Screen stream stopped: domain=\(failure.domain, privacy: .public), code=\(failure.code), description=\(failure.localizedDescription, privacy: .public)")
         DispatchQueue.main.async {
             guard self.stream === stream else { return }

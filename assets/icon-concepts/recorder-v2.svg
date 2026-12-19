@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <title>Recorder — dimensional capture frame</title>
+  <desc>Four extruded ivory capture corners turned slightly around the vertical axis, framing a coral recording dot.</desc>
+  <defs>
+    <!-- Perspective: the left edge is closer, the right edge recedes. -->
+    <g id="corners" stroke-width="48" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M302 402V306Q302 258 347 263L422 271"/>
+      <path d="M608 290L680 297Q726 302 726 344V420"/>
+      <path d="M726 604V680Q726 722 680 727L608 734"/>
+      <path d="M422 753L347 761Q302 766 302 718V622"/>
+    </g>
+    <linearGradient id="face" x1="300" y1="260" x2="740" y2="770" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="0.48" stop-color="#F4F2ED"/>
+      <stop offset="1" stop-color="#D6D9E0"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="280" y1="280" x2="730" y2="790" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A9AFBD"/>
+      <stop offset="1" stop-color="#626A7C"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="15"/>
+    </filter>
+  </defs>
+  <rect id="tile" x="64" y="64" width="896" height="896" rx="208" fill="#20232B"/>
+  <use href="#corners" transform="translate(-12 30)" stroke="#000000" opacity="0.45" filter="url(#shadow)"/>
+  <!-- Stacked contours form a continuous 22px extrusion; all remain editable vectors. -->
+  <g id="frame-depth" stroke="url(#edge)">
+    <use href="#corners" transform="translate(-22 13.2)"/>
+    <use href="#corners" transform="translate(-21 12.6)"/>
+    <use href="#corners" transform="translate(-20 12.0)"/>
+    <use href="#corners" transform="translate(-19 11.4)"/>
+    <use href="#corners" transform="translate(-18 10.8)"/>
+    <use href="#corners" transform="translate(-17 10.2)"/>
+    <use href="#corners" transform="translate(-16 9.6)"/>
+    <use href="#corners" transform="translate(-15 9.0)"/>
+    <use href="#corners" transform="translate(-14 8.4)"/>
+    <use href="#corners" transform="translate(-13 7.8)"/>
+    <use href="#corners" transform="translate(-12 7.2)"/>
+    <use href="#corners" transform="translate(-11 6.6)"/>
+    <use href="#corners" transform="translate(-10 6.0)"/>
+    <use href="#corners" transform="translate(-9 5.4)"/>
+    <use href="#corners" transform="translate(-8 4.8)"/>
+    <use href="#corners" transform="translate(-7 4.2)"/>
+    <use href="#corners" transform="translate(-6 3.6)"/>
+    <use href="#corners" transform="translate(-5 3.0)"/>
+    <use href="#corners" transform="translate(-4 2.4)"/>
+    <use href="#corners" transform="translate(-3 1.8)"/>
+    <use href="#corners" transform="translate(-2 1.2)"/>
+    <use href="#corners" transform="translate(-1 0.6)"/>
+  </g>
+  <use id="frame-face" href="#corners" stroke="url(#face)"/>
+  <circle id="record-dot" cx="512" cy="512" r="112" fill="#FF605B"/>
+</svg>
